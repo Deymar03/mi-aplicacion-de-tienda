@@ -1,4 +1,6 @@
-import { StyleSheet, Text, type TextProps } from 'react-native';
+import { Platform, StyleSheet, Text, type TextProps } from 'react-native';
+
+import { useEscala } from '@/hooks/use-escala';
 
 import { useThemeColor } from '@/hooks/use-theme-color';
 
@@ -17,21 +19,34 @@ export function ThemedText({
 }: ThemedTextProps) {
   const color = useThemeColor({ light: lightColor, dark: darkColor }, 'text');
   const linkColor = useThemeColor({}, 'primary');
+  const escala = useEscala();
 
-  return (
-    <Text
-      style={[
-        { color },
-        type === 'default' ? styles.default : undefined,
-        type === 'title' ? styles.title : undefined,
-        type === 'defaultSemiBold' ? styles.defaultSemiBold : undefined,
-        type === 'subtitle' ? styles.subtitle : undefined,
-        type === 'link' ? [styles.link, { color: linkColor }] : undefined,
-        style,
-      ]}
-      {...rest}
-    />
-  );
+  const estilo = [
+    { color },
+    type === 'default' ? styles.default : undefined,
+    type === 'title' ? styles.title : undefined,
+    type === 'defaultSemiBold' ? styles.defaultSemiBold : undefined,
+    type === 'subtitle' ? styles.subtitle : undefined,
+    type === 'link' ? [styles.link, { color: linkColor }] : undefined,
+    style,
+  ];
+
+  // Versión web en pantallas chicas: los textos se reducen en proporción al ancho.
+  if (Platform.OS === 'web' && escala !== 1) {
+    const plano = StyleSheet.flatten(estilo) ?? {};
+    return (
+      <Text
+        style={[
+          plano,
+          plano.fontSize ? { fontSize: Math.round(plano.fontSize * escala) } : undefined,
+          plano.lineHeight ? { lineHeight: Math.round(plano.lineHeight * escala) } : undefined,
+        ]}
+        {...rest}
+      />
+    );
+  }
+
+  return <Text style={estilo} {...rest} />;
 }
 
 

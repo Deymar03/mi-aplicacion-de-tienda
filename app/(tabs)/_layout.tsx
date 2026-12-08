@@ -1,11 +1,14 @@
 import { Tabs } from 'expo-router';
 import React from 'react';
+import { Platform, View } from 'react-native';
 
 import { HapticTab } from '@/components/haptic-tab';
 import { IconSymbol } from '@/components/ui/icon-symbol';
 import { Colors } from '@/constants/theme';
 import { useAuth } from '@/context/AuthContext';
 import { useCart } from '@/context/CartContext';
+import { useTransactions } from '@/context/TransactionContext';
+import { ANCHO_MAXIMO_WEB, useEscala } from '@/hooks/use-escala';
 import { useColorScheme } from '@/hooks/use-color-scheme';
 
 export default function TabLayout() {
@@ -13,11 +16,23 @@ export default function TabLayout() {
   const colors = Colors[colorScheme];
   const { isAdmin } = useAuth();
   const { items } = useCart();
+  const { pedidosPendientes } = useTransactions();
+  const escala = useEscala();
 
   // Cantidad de productos en el carrito (solo para clientes).
   const cantidadCarrito = items.reduce((acc, item) => acc + item.cantidad, 0);
 
-  return (
+  // En la web, el contenido se centra con un ancho máximo para que no se estire en pantallas grandes.
+  const envolver = (contenido: React.ReactElement) =>
+    Platform.OS === 'web' ? (
+      <View style={{ flex: 1, width: '100%', maxWidth: ANCHO_MAXIMO_WEB, alignSelf: 'center' }}>
+        {contenido}
+      </View>
+    ) : (
+      contenido
+    );
+
+  return envolver(
     <Tabs
       screenOptions={{
         headerShown: false,
@@ -31,10 +46,10 @@ export default function TabLayout() {
           borderTopWidth: 1,
           paddingBottom: 5,
           paddingTop: 5,
-          height: 65,
+          height: Math.round(65 * escala),
         },
         tabBarLabelStyle: {
-          fontSize: 12,
+          fontSize: Math.round(12 * escala),
           fontWeight: '600',
           marginTop: 5,
         },
@@ -46,7 +61,7 @@ export default function TabLayout() {
         options={{
           title: isAdmin ? 'Inventario' : 'Productos',
           tabBarIcon: ({ color }) => (
-            <IconSymbol size={28} name={isAdmin ? 'cube.box.fill' : 'magnifyingglass'} color={color} />
+            <IconSymbol size={Math.round(28 * escala)} name={isAdmin ? 'cube.box.fill' : 'magnifyingglass'} color={color} />
           ),
         }}
       />
@@ -55,9 +70,15 @@ export default function TabLayout() {
         name="ventas"
         options={{
           title: isAdmin ? 'Reportes' : 'Carrito',
-          tabBarBadge: !isAdmin && cantidadCarrito > 0 ? cantidadCarrito : undefined,
+          tabBarBadge: isAdmin
+            ? pedidosPendientes.length > 0
+              ? pedidosPendientes.length
+              : undefined
+            : cantidadCarrito > 0
+              ? cantidadCarrito
+              : undefined,
           tabBarIcon: ({ color }) => (
-            <IconSymbol size={28} name={isAdmin ? 'chart.bar.fill' : 'cart.fill'} color={color} />
+            <IconSymbol size={Math.round(28 * escala)} name={isAdmin ? 'chart.bar.fill' : 'cart.fill'} color={color} />
           ),
         }}
       />

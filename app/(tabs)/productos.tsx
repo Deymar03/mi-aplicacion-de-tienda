@@ -10,6 +10,10 @@ import { useProducts } from '@/context/ProductContext';
 import { useCart } from '@/context/CartContext';
 import { useEffect, useState } from 'react';
 import { mensajeDeError } from '@/utils/errores';
+import { avisar } from '@/utils/avisos';
+import { formatBs, formatFecha } from '@/utils/formato';
+import { HistorialProducto } from '@/context/ProductContext';
+import { useAnchoTarjeta } from '@/hooks/use-escala';
 import { esUrlRemota, subirImagenProducto } from '@/utils/imagenes';
 
 //*funciones
@@ -81,7 +85,8 @@ export default function ProductosScreen() {
   const {
     productos,
     agregarProducto,
-    actualizarProducto,
+    actualizarStockPrecio,
+    obtenerHistorial,
     eliminarProducto,
     siguienteCodigo,
     isLoading,
@@ -157,9 +162,7 @@ const [
 
   //* funciones para ver el card de productos
 
-  const [editVisible, setEditVisible] =
-      useState(false);
-          const [
+      const [
         detalleVisible,
         setDetalleVisible,
       ] = useState(false);
@@ -169,41 +172,16 @@ const [
         setProductoDetalle,
       ] = useState<any>(null);
 
-  const [editProduct, setEditProduct] =
-    useState<any>(null);
-
-  const [editNombre, setEditNombre] =
-    useState('');
-
-  const [
-    editDescripcion,
-    setEditDescripcion,
-  ] = useState('');
-
-  const [
-    editCategoria,
-    setEditCategoria,
-  ] = useState('');
-
-  const [editCodigo, setEditCodigo] =
-    useState('');
-
-  const [editCompra, setEditCompra] =
-    useState('');
-
-  const [editVenta, setEditVenta] =
-    useState('');
-
-  const [editStock, setEditStock] =
-    useState('');
-
-    const [editMarca, setEditMarca] =
-  useState('');
-
-const [
-  editUnidadMedida,
-  setEditUnidadMedida,
-] = useState('Unidad');
+  //* ventana "Stock / Precio" (reemplaza al antiguo botón Editar) + historial de precios
+  const [ajusteProducto, setAjusteProducto] = useState<any>(null);
+  const [ajusteAgregar, setAjusteAgregar] = useState('');
+  const [ajusteCompra, setAjusteCompra] = useState('');
+  const [ajusteVenta, setAjusteVenta] = useState('');
+  const [ajusteMotivo, setAjusteMotivo] = useState('');
+  const [ajusteGuardando, setAjusteGuardando] = useState(false);
+  const [historial, setHistorial] = useState<HistorialProducto[] | null>(null);
+  const [historialCargando, setHistorialCargando] = useState(false);
+  const anchoTarjeta = useAnchoTarjeta();
 
   //! codigo de producto automatico no tocar mas
 
@@ -396,30 +374,95 @@ const seleccionarImagen =
     }
 };
 
-  //! variables para la edicion (conecta con la base de datos)
+  //! ajuste de stock y precio (guarda en la base de datos y deja registro en el historial)
 
-const handleEditar = (prod: any) => {
-  setEditProduct(prod);
+const aNumero = (texto: string) => Number(texto.trim().replace(',', '.'));
 
-  setEditNombre(prod.nombre || '');
+const abrirAjuste = (prod: any) => {
+  setAjusteProducto(prod);
+  setAjusteAgregar('');
+  setAjusteCompra(String(prod.precioCompra ?? 0));
+  setAjusteVenta(String(prod.precioVenta ?? 0));
+  setAjusteMotivo('');
+  setHistorial(null);
+};
 
-  setEditDescripcion(prod.descripcion || '');
+const cargarHistorial = async () => {
+  if (!ajusteProducto?.id) return;
+  setHistorialCargando(true);
+  try {
+    setHistorial(await obtenerHistorial(ajusteProducto.id));
+  } catch (error) {
+    avisar('No se pudo cargar el historial', mensajeDeError(error));
+  } finally {
+    setHistorialCargando(false);
+  }
+};
 
-  setEditCategoria(prod.categoria || '');
+const guardarAjuste = async () => {
+  if (!ajusteProducto?.id || ajusteGuardando) return;
 
-  setEditCodigo(prod.codigoProducto || '');
+  const agregar = ajusteAgregar.trim() === '' ? 0 : aNumero(ajusteAgregar);
+  const compra = aNumero(ajusteCompra);
+  const venta = aNumero(ajusteVenta);
 
-  setEditCompra(String(prod.precioCompra || 0));
+  if (!Number.isInteger(agregar)) {
+    avisar('Cantidad inválida', 'Las unidades a agregar deben ser un número entero (usa signo − para restar).');
+    return;
+  }
+  if (!Number.isFinite(compra) || !Number.isFinite(venta) || compra < 0 || venta <= 0) {
+    avisar('Precios inválidos', 'Ingresa precios numéricos (el precio de venta debe ser mayor a 0).');
+    return;
+  }
+  if (ajusteProducto.stock + agregar < 0) {
+    avisar('Stock inválido', `El stock no puede quedar negativo (actual: ${ajusteProducto.stock}).`);
+    return;
+  }
 
-  setEditVenta(String(prod.precioVenta || 0));
+  const cambioCompra = compra !== ajusteProducto.precioCompra;
+  const cambioVenta = venta !== ajusteProducto.precioVenta;
+  if (agregar === 0 && !cambioCompra && !cambioVenta) {
+    avisar('Sin cambios', 'No modificaste el stock ni los precios.');
+    return;
+  }
 
-  setEditStock(String(prod.stock || 0));
+  setAjusteGuardando(true);
+  try {
+    await actualizarStockPrecio(ajusteProducto.id, {
+      agregar,
+      precioCompra: cambioCompra ? compra : undefined,
+      precioVenta: cambioVenta ? venta : undefined,
+      motivo: ajusteMotivo,
+    });
+    setAjusteProducto(null);
+    avisar('Guardado', 'El cambio quedó registrado en el historial del producto.');
+  } catch (error) {
+    avisar('No se pudo guardar', mensajeDeError(error));
+  } finally {
+    setAjusteGuardando(false);
+  }
+};
 
-  setEditMarca(prod.marca || '');
+const etiquetaCampo = (campo: string) =>
+  campo === 'precio_venta'
+    ? 'Precio de venta'
+    : campo === 'precio_compra'
+      ? 'Precio de compra'
+      : campo === 'stock'
+        ? 'Stock'
+        : campo === 'activo'
+          ? 'Disponible'
+          : campo === 'nombre'
+            ? 'Nombre'
+            : campo === 'categoria'
+              ? 'Categoría'
+              : campo;
 
-  setEditUnidadMedida(prod.unidadMedida || 'Unidad');
-
-  setEditVisible(true);
+const valorHistorial = (campo: string, valor: string | null) => {
+  if (valor === null || valor === undefined) return '—';
+  if (campo === 'precio_venta' || campo === 'precio_compra') return formatBs(valor);
+  if (campo === 'activo') return valor === 'true' ? 'Sí' : 'No';
+  return valor;
 };
 
 //* esto es la cart desplegable para poder ver los detalles del producto
@@ -430,70 +473,7 @@ const verProducto = (
   setProductoDetalle(producto);
   setDetalleVisible(true);
 };
- //* funcion para guardar editados
- 
- //! proximamente debemos quitar la edicion para poder hacer un historial de registro al momento de añadir mas productos recomendacion de ing miguel
-
-const guardarEdicion = async () => {
-  try {
-    if (!editProduct?.id) {
-      Alert.alert(
-        'Error',
-        'Producto inválido'
-      );
-
-      return;
-    }
-
-    const compra = Number(editCompra);
-    const venta = Number(editVenta);
-    const cantidad = Number(editStock);
-
-    if (!editNombre.trim()) {
-      Alert.alert('Faltan datos', 'El nombre no puede estar vacío.');
-      return;
-    }
-    if (!Number.isFinite(compra) || !Number.isFinite(venta) || compra < 0 || venta <= 0) {
-      Alert.alert('Precios inválidos', 'Ingresa precios numéricos (el precio de venta debe ser mayor a 0).');
-      return;
-    }
-    if (!Number.isInteger(cantidad) || cantidad < 0) {
-      Alert.alert('Cantidad inválida', 'La cantidad debe ser un número entero (0 o más).');
-      return;
-    }
-
-    const datosActualizados = {
-      nombre: editNombre,
-      descripcion: editDescripcion,
-      categoria: editCategoria,
-      codigoProducto: editCodigo,
-      marca: editMarca,
-      unidadMedida:editUnidadMedida,
-      precioCompra: compra,
-      precioVenta: venta,
-      stock: cantidad,
-    };
-
-
-    await actualizarProducto(
-      editProduct.id,
-      datosActualizados
-    );
-
-    setEditVisible(false);
-
-    Alert.alert(
-      'Éxito',
-      'Producto actualizado'
-    );
-  } catch (error) {
-    console.warn('ERROR UPDATE:', error);
-
-    Alert.alert('No se pudo actualizar', mensajeDeError(error));
-  }
-};
-
-//* esto sirve para eliminar productos o en caso esconderlos del usuario
+ //* esto sirve para eliminar productos o en caso esconderlos del usuario
 
 const confirmarEliminar = (
   id: string
@@ -756,12 +736,17 @@ const confirmarEliminar = (
                 style={[
                   styles.catBtn,
                   categoria === cat && {
-                    backgroundColor: colors.border,
+                    backgroundColor: colors.primary,
+                    borderColor: colors.primary,
                   },
                 ]}
                 onPress={() => setCategoria(cat)}
               >
-                <ThemedText style={{ color: colors.primaryText }}>
+                <ThemedText
+                  style={{
+                    color: categoria === cat ? colors.primaryText : colors.text,
+                  }}
+                >
                   {cat}
                 </ThemedText>
               </TouchableOpacity>
@@ -871,6 +856,7 @@ const confirmarEliminar = (
         key={producto.id}
         style={[
           styles.productCard,
+          { width: anchoTarjeta },
           { backgroundColor: colors.card },
         ]}
       >
@@ -965,10 +951,10 @@ const confirmarEliminar = (
                 styles.editBtn,
                 { backgroundColor: colors.actionInfo },
               ]}
-              onPress={() => handleEditar(producto)}
+              onPress={() => abrirAjuste(producto)}
             >
               <ThemedText style={{ color: colors.actionText }}>
-                Editar
+                Stock / Precios
               </ThemedText>
             </TouchableOpacity>
 
@@ -1019,278 +1005,145 @@ const confirmarEliminar = (
   </View>
 </ScrollView>
 
-{/* MODAL DE EDICIÓN */}
+{/* MODAL: STOCK / PRECIO + HISTORIAL */}
 <Modal
-  visible={editVisible && !!editProduct}
+  visible={!!ajusteProducto}
   transparent={true}
   animationType="fade"
   statusBarTranslucent={true}
-  onRequestClose={() => setEditVisible(false)}
+  onRequestClose={() => setAjusteProducto(null)}
 >
   <View style={styles.modalOverlay}>
-    <View
-      style={[
-        styles.modalContent,
-        { backgroundColor: colors.card },
-      ]}
-    >
-      <ScrollView
-        showsVerticalScrollIndicator={true}
-        keyboardShouldPersistTaps="handled"
-      >
-        <ThemedText style={styles.modalTitle}>
-          Editar producto
-        </ThemedText>
+    <View style={[styles.modalContent, { backgroundColor: colors.card, borderColor: colors.border }]}>
+      <ScrollView showsVerticalScrollIndicator={true} keyboardShouldPersistTaps="handled">
+        <ThemedText style={styles.modalTitle}>Aumentar stock / actualizar precios</ThemedText>
 
-        <ThemedText
-          style={[
-            styles.toggleText,
-            { color: colors.primaryText },
-          ]}
-        >
-          nombre producto
-        </ThemedText>
+        {ajusteProducto && (
+          <>
+            <ThemedText style={{ fontWeight: '700', textAlign: 'center' }}>
+              {ajusteProducto.nombre}
+            </ThemedText>
+            <ThemedText style={{ textAlign: 'center', color: colors.secondaryText, marginBottom: 12 }}>
+              Stock actual: {ajusteProducto.stock} · Venta {formatBs(ajusteProducto.precioVenta)} · Compra{' '}
+              {formatBs(ajusteProducto.precioCompra)}
+            </ThemedText>
 
-        <TextInput
-          style={[
-            styles.input,
-            {
-              color: colors.text,
-              borderColor: colors.border,
-              backgroundColor: colors.card,
-            },
-          ]}
-          value={editNombre}
-          onChangeText={setEditNombre}
-          placeholder="Nombre"
-          placeholderTextColor={colors.mutedText}
-        />
+            <ThemedText style={{ color: colors.text, marginBottom: 4 }}>
+              Unidades a agregar (con − para restar)
+            </ThemedText>
+            <TextInput
+              style={[styles.input, { color: colors.text, borderColor: colors.border, backgroundColor: colors.input }]}
+              value={ajusteAgregar}
+              onChangeText={setAjusteAgregar}
+              keyboardType="numbers-and-punctuation"
+              placeholder="Ej. 20"
+              placeholderTextColor={colors.mutedText}
+            />
+            {ajusteAgregar.trim() !== '' && Number.isInteger(aNumero(ajusteAgregar)) && (
+              <ThemedText style={{ color: colors.secondaryText, marginBottom: 6 }}>
+                El stock quedará en {ajusteProducto.stock + aNumero(ajusteAgregar)}
+              </ThemedText>
+            )}
 
-        <ThemedText
-          style={[
-            styles.toggleText,
-            { color: colors.primaryText },
-          ]}
-        >
-          descripcion
-        </ThemedText>
+            <ThemedText style={{ color: colors.text, marginBottom: 4 }}>Precio de compra (Bs.)</ThemedText>
+            <TextInput
+              style={[styles.input, { color: colors.text, borderColor: colors.border, backgroundColor: colors.input }]}
+              value={ajusteCompra}
+              onChangeText={setAjusteCompra}
+              keyboardType="decimal-pad"
+              placeholderTextColor={colors.mutedText}
+            />
 
-        <TextInput
-          style={[
-            styles.input,
-            {
-              color: colors.text,
-              borderColor: colors.border,
-              backgroundColor: colors.card,
-            },
-          ]}
-          value={editDescripcion}
-          onChangeText={setEditDescripcion}
-          placeholder="Descripción"
-          placeholderTextColor={colors.mutedText}
-          multiline
-        />
+            <ThemedText style={{ color: colors.text, marginBottom: 4 }}>Precio de venta (Bs.)</ThemedText>
+            <TextInput
+              style={[styles.input, { color: colors.text, borderColor: colors.border, backgroundColor: colors.input }]}
+              value={ajusteVenta}
+              onChangeText={setAjusteVenta}
+              keyboardType="decimal-pad"
+              placeholderTextColor={colors.mutedText}
+            />
 
-        <ThemedText
-          style={[
-            styles.toggleText,
-            { color: colors.primaryText },
-          ]}
-        >
-          categoria
-        </ThemedText>
+            {Number.isFinite(aNumero(ajusteVenta)) && Number.isFinite(aNumero(ajusteCompra)) && (
+              <ThemedText
+                style={{
+                  marginBottom: 6,
+                  color: aNumero(ajusteVenta) < aNumero(ajusteCompra) ? colors.stockLow : colors.profit,
+                }}
+              >
+                Ganancia por unidad: {formatBs(aNumero(ajusteVenta) - aNumero(ajusteCompra))}
+                {aNumero(ajusteVenta) < aNumero(ajusteCompra) ? ' (¡vendes por debajo del costo!)' : ''}
+              </ThemedText>
+            )}
 
-        <View style={styles.categorias}>
-          {CATEGORIAS.map((cat) => (
+            <ThemedText style={{ color: colors.text, marginBottom: 4 }}>Motivo (opcional)</ThemedText>
+            <TextInput
+              style={[styles.input, { color: colors.text, borderColor: colors.border, backgroundColor: colors.input }]}
+              value={ajusteMotivo}
+              onChangeText={setAjusteMotivo}
+              placeholder="Ej. Subió el precio del dólar / llegó pedido"
+              placeholderTextColor={colors.mutedText}
+            />
+
+            <View style={styles.modalButtons}>
+              <TouchableOpacity
+                style={[styles.saveBtn, { backgroundColor: colors.actionSuccess, opacity: ajusteGuardando ? 0.6 : 1 }]}
+                disabled={ajusteGuardando}
+                onPress={guardarAjuste}
+              >
+                <ThemedText style={{ color: colors.actionText }}>
+                  {ajusteGuardando ? 'Guardando…' : 'Guardar'}
+                </ThemedText>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[styles.cancelBtn, { backgroundColor: colors.actionDanger }]}
+                onPress={() => setAjusteProducto(null)}
+              >
+                <ThemedText style={{ color: colors.actionText }}>Cancelar</ThemedText>
+              </TouchableOpacity>
+            </View>
+
+            {/* Historial de precios y stock */}
             <TouchableOpacity
-              key={cat}
               style={[
-                styles.catBtn,
-                editCategoria === cat && {
-                  backgroundColor: colors.border,
-                },
+                styles.cancelBtn,
+                { backgroundColor: colors.tableHeader, borderColor: colors.border, marginTop: 14, flex: 0 },
               ]}
-              onPress={() => setEditCategoria(cat)}
+              onPress={cargarHistorial}
+              disabled={historialCargando}
             >
-              <ThemedText style={{ color: colors.primaryText }}>
-                {cat}
+              <ThemedText style={{ color: colors.text }}>
+                {historialCargando ? 'Cargando…' : historial ? 'Actualizar historial' : 'Ver historial de precios'}
               </ThemedText>
             </TouchableOpacity>
-          ))}
-        </View>
 
-        <ThemedText
-          style={[
-            styles.toggleText,
-            { color: colors.primaryText },
-          ]}
-        >
-          codigo producto
-        </ThemedText>
-
-        <TextInput
-          style={[
-            styles.input,
-            {
-              color: colors.text,
-              borderColor: colors.border,
-              backgroundColor: colors.card,
-            },
-          ]}
-          value={editCodigo}
-          editable={false}
-          placeholder="Código"
-          placeholderTextColor={colors.mutedText}
-        />
-
-        <ThemedText
-          style={[
-            styles.toggleText,
-            { color: colors.primaryText },
-          ]}
-        >
-          Marca
-        </ThemedText>
-
-        <TextInput
-          style={[
-            styles.input,
-            {
-              color: colors.text,
-              borderColor: colors.border,
-              backgroundColor: colors.card,
-            },
-          ]}
-          value={editMarca}
-          onChangeText={setEditMarca}
-          placeholder="Marca"
-          placeholderTextColor={colors.mutedText}
-        />
-
-        <ThemedText
-          style={[
-            styles.toggleText,
-            { color: colors.primaryText },
-          ]}
-        >
-          unidad de medida
-        </ThemedText>
-
-        <TextInput
-          style={[
-            styles.input,
-            {
-              color: colors.text,
-              borderColor: colors.border,
-              backgroundColor: colors.card,
-            },
-          ]}
-          value={editUnidadMedida}
-          onChangeText={setEditUnidadMedida}
-          placeholder="Unidad de medida"
-          placeholderTextColor={colors.mutedText}
-        />
-
-        <ThemedText
-          style={[
-            styles.toggleText,
-            { color: colors.primaryText },
-          ]}
-        >
-          precio de Compra
-        </ThemedText>
-
-        <TextInput
-          style={[
-            styles.input,
-            {
-              color: colors.text,
-              borderColor: colors.border,
-              backgroundColor: colors.card,
-            },
-          ]}
-          value={editCompra}
-          onChangeText={setEditCompra}
-          keyboardType="numeric"
-          placeholder="Precio compra"
-          placeholderTextColor={colors.mutedText}
-        />
-
-        <ThemedText
-          style={[
-            styles.toggleText,
-            { color: colors.primaryText },
-          ]}
-        >
-          precio de venta
-        </ThemedText>
-
-        <TextInput
-          style={[
-            styles.input,
-            {
-              color: colors.text,
-              borderColor: colors.border,
-              backgroundColor: colors.card,
-            },
-          ]}
-          value={editVenta}
-          onChangeText={setEditVenta}
-          keyboardType="numeric"
-          placeholder="Precio venta"
-          placeholderTextColor={colors.mutedText}
-        />
-
-        <ThemedText
-          style={[
-            styles.toggleText,
-            { color: colors.primaryText },
-          ]}
-        >
-          cantidad disponible
-        </ThemedText>
-
-        <TextInput
-          style={[
-            styles.input,
-            {
-              color: colors.text,
-              borderColor: colors.border,
-              backgroundColor: colors.card,
-            },
-          ]}
-          value={editStock}
-          onChangeText={setEditStock}
-          keyboardType="numeric"
-          placeholder="cantidad"
-          placeholderTextColor={colors.mutedText}
-        />
-
-        <View style={styles.modalButtons}>
-          <TouchableOpacity
-            style={[
-              styles.saveBtn,
-              { backgroundColor: colors.actionSuccess },
-            ]}
-            onPress={guardarEdicion}
-          >
-            <ThemedText style={{ color: colors.actionText }}>
-              Guardar
-            </ThemedText>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[
-              styles.cancelBtn,
-              { backgroundColor: colors.actionDanger },
-            ]}
-            onPress={() => setEditVisible(false)}
-          >
-            <ThemedText style={{ color: colors.primaryText }}>
-              Cancelar
-            </ThemedText>
-          </TouchableOpacity>
-        </View>
+            {historial && (
+              <View style={{ marginTop: 10, gap: 8 }}>
+                {historial.length === 0 ? (
+                  <ThemedText style={{ color: colors.secondaryText, textAlign: 'center' }}>
+                    Aún no hay cambios registrados.
+                  </ThemedText>
+                ) : (
+                  historial.map((h) => (
+                    <View
+                      key={h.id}
+                      style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 8, padding: 8 }}
+                    >
+                      <ThemedText style={{ fontWeight: '700' }}>
+                        {etiquetaCampo(h.campo)}: {valorHistorial(h.campo, h.valor_anterior)} →{' '}
+                        {valorHistorial(h.campo, h.valor_nuevo)}
+                      </ThemedText>
+                      <ThemedText style={{ fontSize: 12, color: colors.secondaryText }}>
+                        {formatFecha(h.fecha)} · {h.usuario_nombre ?? 'Sistema'}
+                        {h.motivo ? ` · ${h.motivo}` : ''}
+                      </ThemedText>
+                    </View>
+                  ))
+                )}
+              </View>
+            )}
+          </>
+        )}
       </ScrollView>
     </View>
   </View>

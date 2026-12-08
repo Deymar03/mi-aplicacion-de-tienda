@@ -76,14 +76,37 @@ const siguienteCodigoDesde = (categoria: string, codigos: (string | null | undef
   return `${base}${String(maximo + 1).padStart(3, '0')}`;
 };
 
+/** Una línea del historial de cambios de un producto (tabla `historial_productos`). */
+export interface HistorialProducto {
+  id: string;
+  producto_id: string;
+  producto_nombre: string | null;
+  usuario_nombre: string | null;
+  campo: 'stock' | 'precio_compra' | 'precio_venta' | string;
+  valor_anterior: string | null;
+  valor_nuevo: string | null;
+  motivo?: string | null;
+  fecha: string;
+}
+
 interface ProductContextType {
   /** Productos activos (los dados de baja no aparecen). */
   productos: Product[];
   agregarProducto: (producto: Omit<Product, 'id'>) => Promise<void>;
   actualizarProducto: (id: string, producto: Partial<Product>) => Promise<void>;
   eliminarProducto: (id: string) => Promise<void>;
+  /**
+   * Solo administrador: suma (o resta, con número negativo) unidades de stock y/o cambia los precios.
+   * Cada cambio queda registrado en el historial con fecha, valor anterior y nuevo.
+   */
+  actualizarStockPrecio: (
+    id: string,
+    cambios: { agregar?: number; precioCompra?: number; precioVenta?: number; motivo?: string }
+  ) => Promise<void>;
+  /** Historial de precios y stock de un producto (más reciente primero). Solo administrador. */
+  obtenerHistorial: (id: string) => Promise<HistorialProducto[]>;
   obtenerProducto: (id: string) => Product | undefined;
-  /** Solo para el flujo de compra "clásico" (sin función SQL). Prefiere TransactionContext.registrarCompra. */
+  /** En desuso: el stock ahora se descuenta en el servidor al confirmar un pedido. */
   reducirStock: (id: string, cantidad: number) => Promise<void>;
   buscarProductoExistente: (nombre: string) => Product | undefined;
   /** Vista previa del siguiente código para una categoría (incluye productos dados de baja). */
@@ -124,6 +147,15 @@ export const ProductProvider = ({ children }: { children: React.ReactNode }) => 
     }
   }, []);
 
+  const upsertLocal = useCallback((row: ProductRow) => {
+    const producto = mapearProducto(row);
+    setTodos((prev) =>
+      prev.some((p) => p.id === producto.id)
+        ? prev.map((p) => (p.id === producto.id ? producto : p))
+        : [producto, ...prev]
+    );
+  }, []);
+
   // Cargar y escuchar cambios solo cuando hay una sesión iniciada.
   useEffect(() => {
     if (!userId) {
@@ -133,14 +165,7 @@ export const ProductProvider = ({ children }: { children: React.ReactNode }) => 
 
     fetchProductos();
 
-    const upsert = (row: ProductRow) => {
-      const producto = mapearProducto(row);
-      setTodos((prev) =>
-        prev.some((p) => p.id === producto.id)
-          ? prev.map((p) => (p.id === producto.id ? producto : p))
-          : [producto, ...prev]
-      );
-    };
+    const upsert = upsertLocal;
 
     const channel = supabase
       .channel(`products-${userId}`)
@@ -155,7 +180,7 @@ export const ProductProvider = ({ children }: { children: React.ReactNode }) => 
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [userId, fetchProductos]);
+  }, [userId, fetchProductos, upsertLocal]);
 
   const productos = useMemo(() => todos.filter((p) => p.activo !== false), [todos]);
 
@@ -234,6 +259,43 @@ export const ProductProvider = ({ children }: { children: React.ReactNode }) => 
     if (error) throw error;
   };
 
+  const actualizarStockPrecio = async (
+    id: string,
+    cambios: { agregar?: number; precioCompra?: number; precioVenta?: number; motivo?: string }
+  ) => {
+    const { data, error } = await supabase.rpc('actualizar_stock_precio', {
+      p_producto: id,
+      p_agregar: cambios.agregar ?? 0,
+      p_precio_compra: cambios.precioCompra ?? null,
+      p_precio_venta: cambios.precioVenta ?? null,
+      p_motivo: cambios.motivo?.trim() || null,
+    });
+
+    if (error) {
+      if (error.code === 'PGRST202' || /could not find the function/i.test(error.message)) {
+        throw new Error(
+          'Falta configurar la base de datos (actualizar_stock_precio). Ejecuta supabase/pedidos.sql en Supabase.'
+        );
+      }
+      throw new Error(error.message);
+    }
+
+    // Refleja el cambio al instante (Realtime lo confirmará).
+    if (data) upsertLocal(data as ProductRow);
+  };
+
+  const obtenerHistorial = async (id: string): Promise<HistorialProducto[]> => {
+    const { data, error } = await supabase
+      .from('historial_productos')
+      .select('*')
+      .eq('producto_id', id)
+      .order('fecha', { ascending: false })
+      .limit(100);
+
+    if (error) throw new Error(error.message);
+    return (data ?? []) as HistorialProducto[];
+  };
+
   const reducirStock = async (id: string, cantidad: number) => {
     const producto = todos.find((p) => p.id === id);
     if (!producto) return;
@@ -271,6 +333,8 @@ export const ProductProvider = ({ children }: { children: React.ReactNode }) => 
       agregarProducto,
       actualizarProducto,
       eliminarProducto,
+      actualizarStockPrecio,
+      obtenerHistorial,
       reducirStock,
       buscarProductoExistente,
       obtenerProducto,
