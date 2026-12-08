@@ -1,4 +1,4 @@
-import { Platform, StyleSheet, Text, type TextProps } from 'react-native';
+import { Platform, StyleSheet, Text, type TextProps, type TextStyle } from 'react-native';
 
 import { useEscala } from '@/hooks/use-escala';
 
@@ -33,7 +33,7 @@ export function ThemedText({
 
   // Versión web en pantallas chicas: los textos se reducen en proporción al ancho.
   if (Platform.OS === 'web' && escala !== 1) {
-    const plano = StyleSheet.flatten(estilo) ?? {};
+        const plano = (StyleSheet.flatten(estilo) ?? {}) as TextStyle;
     return (
       <Text
         style={[
