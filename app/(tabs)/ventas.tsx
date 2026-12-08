@@ -4,15 +4,19 @@ import { ThemedText } from '@/components/themed-text';
 import { ResumenReportes } from '@/components/reportes-resumen';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
-import {  StyleSheet,  ScrollView,  View,  TouchableOpacity,  Alert,  Image,  TextInput,  Platform,} from 'react-native';
+import {  StyleSheet,  ScrollView,  View,  TouchableOpacity,  Alert,  Image,  TextInput,  Platform,  Modal,} from 'react-native';
 import { Colors } from '@/constants/theme';
 import { useColorScheme } from '@/hooks/use-color-scheme';
 import { useAuth } from '@/context/AuthContext';
 import { useCart } from '@/context/CartContext';
-import { useTransactions } from '@/context/TransactionContext';
+import { estadoDe, useTransactions } from '@/context/TransactionContext';
+import { PedidosAdmin } from '@/components/pedidos-admin';
+import * as ImagePicker from 'expo-image-picker';
+import { avisar, confirmar } from '@/utils/avisos';
+import { useAnchoTarjeta } from '@/hooks/use-escala';
 import DateTimePicker from '@react-native-community/datetimepicker';
-import { useState, useMemo } from 'react';
-import { escapeHtml, formatBs, formatFecha } from '@/utils/formato';
+import { useEffect, useState, useMemo } from 'react';
+import { escapeHtml, formatBs, formatFecha, parseFechaDB } from '@/utils/formato';
 import { mensajeDeError } from '@/utils/errores';
 
 
@@ -45,10 +49,17 @@ export default function VentasScreen() {
   } = useCart();
 
   const {
-    registrarCompra,
+    crearPedido,
+    adjuntarComprobante,
+    cancelarPedido,
     obtenerTransaccionesUsuario,
     obtenerTodasTransacciones,
   } = useTransactions();
+
+  // Foto del comprobante elegida para la solicitud QR en curso.
+  const [comprobanteUri, setComprobanteUri] = useState<string | null>(null);
+  const anchoTarjeta = useAnchoTarjeta();
+
 
   //* estados de formularios o desplegables
 
@@ -314,10 +325,12 @@ if (Platform.OS === 'web') {
 };
   //todo esto es nuestra seccion de reportes para admin
 
+  // El administrador solo reporta ventas CONFIRMADAS (las pendientes, rechazadas y canceladas
+  // no son ingresos ni ganancia). El cliente ve todas sus solicitudes con su estado.
   const ventas = useMemo(
     () =>
       user?.role === 'admin'
-        ? obtenerTodasTransacciones()
+        ? obtenerTodasTransacciones().filter((t) => estadoDe(t) === 'completado')
         : obtenerTransaccionesUsuario(user?.id || ''),
     [user, obtenerTodasTransacciones, obtenerTransaccionesUsuario]
   );
@@ -343,7 +356,7 @@ if (Platform.OS === 'web') {
               );
 
           const fechaVenta =
-            new Date(v.created_at);
+            parseFechaDB(v.created_at);
 
           let fechaMatch = true;
 
@@ -380,10 +393,10 @@ if (Platform.OS === 'web') {
 
       return [...filtradas].sort(
         (a, b) =>
-          new Date(
+          parseFechaDB(
             b.created_at
           ).getTime() -
-          new Date(
+          parseFechaDB(
             a.created_at
           ).getTime()
       );
@@ -397,7 +410,9 @@ if (Platform.OS === 'web') {
 
   const totalVentas =
     useMemo(() => {
-      return ventasOrdenadas.reduce(
+      return ventasOrdenadas
+        .filter((t) => estadoDe(t) === 'completado')
+        .reduce(
         (acc, t) =>
           acc + Number(t.total),
         0
@@ -436,35 +451,103 @@ if (Platform.OS === 'web') {
     
 //* carrito usuario
 
+  /** Elige la foto del comprobante de transferencia desde la galería. */
+  const elegirComprobante = async () => {
+    try {
+      const resultado = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        quality: 0.7,
+      });
+      if (!resultado.canceled && resultado.assets?.[0]?.uri) {
+        setComprobanteUri(resultado.assets[0].uri);
+      }
+    } catch (error) {
+      avisar('No se pudo abrir la galería', mensajeDeError(error));
+    }
+  };
+
+  /** Adjunta (o reintenta adjuntar) el comprobante a una solicitud QR pendiente del historial. */
+  const adjuntarAPedido = async (pedidoId: string) => {
+    try {
+      const resultado = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        quality: 0.7,
+      });
+      if (resultado.canceled || !resultado.assets?.[0]?.uri) return;
+
+      setProcesando(true);
+      await adjuntarComprobante(pedidoId, resultado.assets[0].uri);
+      avisar('Comprobante enviado', 'El administrador revisará tu pago. Esto aún no es una aprobación.');
+    } catch (error) {
+      avisar('No se pudo adjuntar el comprobante', mensajeDeError(error));
+    } finally {
+      setProcesando(false);
+    }
+  };
+
+  const cancelarSolicitud = async (pedidoId: string) => {
+    const ok = await confirmar('Cancelar solicitud', '¿Quieres cancelar esta solicitud de pago?', 'Sí, cancelar');
+    if (!ok) return;
+    try {
+      await cancelarPedido(pedidoId);
+    } catch (error) {
+      avisar('No se pudo cancelar', mensajeDeError(error));
+    }
+  };
+
+  //* Efectivo y QR: la compra queda en espera (sin recibo) hasta que el administrador la apruebe.
   const confirmarCompra = async (metodo: string) => {
     if (procesando || items.length === 0) return;
+
+    if (metodo === 'QR' && !comprobanteUri) {
+      avisar('Falta el comprobante', 'Realiza la transferencia con el QR y adjunta la foto del comprobante.');
+      return;
+    }
 
     setProcesando(true);
     try {
       const itemsCompra = [...items];
 
-      // Una sola operación atómica: valida stock, descuenta inventario y crea el recibo.
-      const transaccion = await registrarCompra(itemsCompra, metodo);
+      // Una sola operación atómica en PostgreSQL con los precios reales de la base de datos.
+      const transaccion = await crearPedido(itemsCompra, metodo);
 
-      setFactura({
-        receipt_id: transaccion.receipt_id,
-        fecha: transaccion.created_at,
-        items: transaccion.items?.length ? transaccion.items : itemsCompra,
-        total: Number(transaccion.total ?? total),
-        cliente: user?.name,
-        carnet: user?.carnet || 'N/A',
-        metodoPago: metodo,
-      });
+      if (metodo === 'QR') {
+        // La solicitud ya existe como "pendiente"; ahora se sube el comprobante.
+        let comprobanteOk = true;
+        try {
+          await adjuntarComprobante(transaccion.id, comprobanteUri as string);
+        } catch (errorComprobante) {
+          comprobanteOk = false;
+          console.warn('Comprobante no adjuntado:', errorComprobante);
+        }
 
-      setFacturaVisible(true);
+        vaciarCarrito();
+        setMostrarPago(false);
+        setMostrarQR(false);
+        setComprobanteUri(null);
+        setHistorialVisible(true);
+
+        avisar(
+          comprobanteOk ? 'Solicitud enviada' : 'Solicitud creada, falta el comprobante',
+          comprobanteOk
+            ? `${transaccion.numero_pedido ?? ''} quedó EN ESPERA. No se genera factura hasta que el administrador apruebe tu pago.`
+            : `${transaccion.numero_pedido ?? ''} quedó en espera, pero no se pudo subir la foto. Entra a "Mi historial" y pulsa "Adjuntar comprobante".`
+        );
+        return;
+      }
+
+      // Efectivo: también queda EN ESPERA hasta que el administrador confirme que recibió el dinero.
+      vaciarCarrito();
       setMostrarPago(false);
       setMostrarQR(false);
-      vaciarCarrito();
-    } catch (error) {
-      Alert.alert(
-        'No se pudo completar la compra',
-        mensajeDeError(error, 'Inténtalo nuevamente.')
+      setHistorialVisible(true);
+
+      avisar(
+        'Pedido enviado',
+        `${transaccion.numero_pedido ?? ''} quedó EN ESPERA. Paga en efectivo al administrador; no se genera factura hasta que él confirme el pago.`
       );
+    } catch (error) {
+      avisar('No se pudo completar la compra', mensajeDeError(error, 'Inténtalo nuevamente.'));
     } finally {
       setProcesando(false);
     }
@@ -1036,6 +1119,7 @@ return (
                     style={[
                       styles.ticket,
                       styles.clientGridItem,
+                      { width: anchoTarjeta },
                       {
                         backgroundColor: colors.card,
                         borderColor: colors.border,
@@ -1043,8 +1127,44 @@ return (
                       },
                     ]}
                   >
+                    {(() => {
+                      const estado = estadoDe(v);
+                      const etiqueta =
+                        estado === 'completado'
+                          ? 'Confirmado'
+                          : estado === 'pendiente'
+                            ? 'En espera de aprobación'
+                            : estado === 'rechazado'
+                              ? 'Rechazado'
+                              : 'Cancelado';
+                      const fondo =
+                        estado === 'completado'
+                          ? colors.actionSuccess
+                          : estado === 'pendiente'
+                            ? colors.actionInfo
+                            : colors.actionDanger;
+                      return (
+                        <View
+                          style={{
+                            alignSelf: 'flex-start',
+                            paddingHorizontal: 8,
+                            paddingVertical: 3,
+                            borderRadius: 6,
+                            backgroundColor: fondo,
+                            marginBottom: 6,
+                          }}
+                        >
+                          <ThemedText style={{ color: colors.actionText, fontSize: 12 }}>
+                            {etiqueta}
+                          </ThemedText>
+                        </View>
+                      );
+                    })()}
+
                     <ThemedText style={{ color: colors.text }}>
-                      {v.receipt_id}
+                      {estadoDe(v) === 'completado'
+                        ? v.receipt_id
+                        : `Solicitud ${v.numero_pedido ?? ''}`}
                     </ThemedText>
 
                     <ThemedText style={{ color: colors.secondaryText }}>
@@ -1064,43 +1184,74 @@ return (
                       Total: Bs. {Number(v.total).toFixed(2)}
                     </ThemedText>
 
-                    <TouchableOpacity
-                      style={[
-                        styles.btn,
-                        {
-                          backgroundColor: colors.primary,
-                          marginTop: 10,
-                        },
-                      ]}
-                      onPress={() => setReciboDetalle(v)}
-                    >
-                      <ThemedText style={{ color: colors.primaryText }}>
-                        Ver recibo
-                      </ThemedText>
-                    </TouchableOpacity>
+                    {estadoDe(v) === 'pendiente' && (
+                      <>
+                        <ThemedText style={{ color: colors.secondaryText, fontSize: 13, marginTop: 6 }}>
+                          {v.metodo_pago !== 'QR'
+                            ? 'Esperando que el administrador confirme tu pago en efectivo; todavía no hay factura.'
+                            : v.comprobante_path
+                              ? 'Comprobante enviado. Esperando que el administrador lo revise; todavía no hay factura.'
+                              : 'Falta adjuntar el comprobante de transferencia.'}
+                        </ThemedText>
 
-                    <TouchableOpacity
-                      style={[
-                        styles.btn,
-                        {
-                          backgroundColor: colors.actionSuccess,
-                          marginTop: 10,
-                        },
-                      ]}
-                      onPress={() =>
-                        imprimirRecibo({
-                          ...v,
-                          cliente: v.usuario_nombre,
-                          carnet: v.profiles?.carnet || 'N/A',
-                          metodoPago: v.metodo_pago,
-                          fecha: v.created_at,
-                        })
-                      }
-                    >
-                      <ThemedText style={{ color: colors.primaryText }}>
-                        Imprimir PDF
+                        {v.metodo_pago === 'QR' && !v.comprobante_path && (
+                          <TouchableOpacity
+                            style={[styles.btn, { backgroundColor: colors.primary, marginTop: 10 }]}
+                            disabled={procesando}
+                            onPress={() => adjuntarAPedido(v.id)}
+                          >
+                            <ThemedText style={{ color: colors.primaryText }}>
+                              Adjuntar comprobante
+                            </ThemedText>
+                          </TouchableOpacity>
+                        )}
+
+                        <TouchableOpacity
+                          style={[styles.btn, { backgroundColor: colors.actionDanger, marginTop: 10 }]}
+                          onPress={() => cancelarSolicitud(v.id)}
+                        >
+                          <ThemedText style={{ color: colors.actionText }}>Cancelar solicitud</ThemedText>
+                        </TouchableOpacity>
+                      </>
+                    )}
+
+                    {estadoDe(v) === 'rechazado' && (
+                      <ThemedText style={{ color: colors.stockLow, fontSize: 13, marginTop: 6 }}>
+                        {v.motivo_rechazo ? `Motivo: ${v.motivo_rechazo}` : 'El administrador rechazó el pago.'}
                       </ThemedText>
-                    </TouchableOpacity>
+                    )}
+
+                    {estadoDe(v) === 'cancelado' && v.motivo_rechazo && (
+                      <ThemedText style={{ color: colors.secondaryText, fontSize: 13, marginTop: 6 }}>
+                        {v.motivo_rechazo}
+                      </ThemedText>
+                    )}
+
+                    {estadoDe(v) === 'completado' && (
+                      <>
+                        <TouchableOpacity
+                          style={[styles.btn, { backgroundColor: colors.primary, marginTop: 10 }]}
+                          onPress={() => setReciboDetalle(v)}
+                        >
+                          <ThemedText style={{ color: colors.primaryText }}>Ver recibo</ThemedText>
+                        </TouchableOpacity>
+
+                        <TouchableOpacity
+                          style={[styles.btn, { backgroundColor: colors.actionSuccess, marginTop: 10 }]}
+                          onPress={() =>
+                            imprimirRecibo({
+                              ...v,
+                              cliente: v.usuario_nombre,
+                              carnet: v.profiles?.carnet || 'N/A',
+                              metodoPago: v.metodo_pago,
+                              fecha: v.confirmado_en || v.created_at,
+                            })
+                          }
+                        >
+                          <ThemedText style={{ color: colors.primaryText }}>Imprimir PDF</ThemedText>
+                        </TouchableOpacity>
+                      </>
+                    )}
                   </View>
                 ))}
               </View>
@@ -1130,8 +1281,6 @@ return (
             styles.btn,
             {
               backgroundColor: colors.primary,
-              marginTop: 60,
-              bottom: 50,
             },
           ]}
           disabled={procesando}
@@ -1148,7 +1297,6 @@ return (
             {
               backgroundColor: colors.primary,
               marginTop: 10,
-              bottom: 50,
             },
           ]}
           onPress={() => setMostrarQR(true)}
@@ -1158,46 +1306,76 @@ return (
           </ThemedText>
         </TouchableOpacity>
 
-        {mostrarQR && (
-          <View style={styles.qrContainer}>
-            <TouchableOpacity
-              style={[
-                styles.btn,
-                {
-                  backgroundColor: colors.actionSuccess,
-                  marginTop: 'auto',
-                },
-              ]}
-              disabled={procesando}
-              onPress={() => confirmarCompra('QR')}
-            >
-              <ThemedText style={{ color: colors.primaryText }}>
-                Confirmar pago QR
-              </ThemedText>
-            </TouchableOpacity>
+        <Modal
+          visible={mostrarQR}
+          transparent
+          animationType="fade"
+          onRequestClose={() => {
+            setMostrarQR(false);
+            setComprobanteUri(null);
+          }}
+        >
+          <View style={styles.qrOverlay}>
+            <View style={[styles.qrCaja, { backgroundColor: colors.card, borderColor: colors.border }]}>
+              <ScrollView contentContainerStyle={{ gap: 10, alignItems: 'center' }} showsVerticalScrollIndicator={false}>
+                <ThemedText style={{ fontWeight: '700', fontSize: 17 }}>Pagar con QR</ThemedText>
+                <ThemedText style={{ textAlign: 'center', color: colors.secondaryText }}>
+                  Total a transferir: Bs. {Number(total).toFixed(2)}
+                </ThemedText>
 
-            <Image
-              source={qrImage}
-              style={styles.qrImage}
-              resizeMode="contain"
-            />
+                <Image source={qrImage} style={styles.qrImage} resizeMode="contain" />
 
-            <TouchableOpacity
-              style={[
-                styles.btn,
-                {
-                  backgroundColor: colors.danger,
-                  marginTop: -20,
-                },
-              ]}
-              onPress={() => setMostrarQR(false)}
-            >
-              <ThemedText style={{ color: colors.primaryText }}>
-                Cancelar
-              </ThemedText>
-            </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.btn, { backgroundColor: colors.primary, alignSelf: 'stretch' }]}
+                  onPress={elegirComprobante}
+                >
+                  <ThemedText style={{ color: colors.primaryText }}>
+                    {comprobanteUri ? 'Cambiar comprobante' : 'Adjuntar comprobante de transferencia'}
+                  </ThemedText>
+                </TouchableOpacity>
+
+                {comprobanteUri ? (
+                  <Image
+                    source={{ uri: comprobanteUri }}
+                    style={{ width: '100%', height: 130, borderRadius: 8 }}
+                    resizeMode="contain"
+                  />
+                ) : null}
+
+                <ThemedText style={{ fontSize: 12, textAlign: 'center', color: colors.secondaryText }}>
+                  Tu pedido quedará EN ESPERA hasta que el administrador apruebe el pago. No se genera factura antes.
+                </ThemedText>
+
+                <TouchableOpacity
+                  style={[
+                    styles.btn,
+                    {
+                      backgroundColor: colors.actionSuccess,
+                      alignSelf: 'stretch',
+                      opacity: procesando || !comprobanteUri ? 0.5 : 1,
+                    },
+                  ]}
+                  disabled={procesando || !comprobanteUri}
+                  onPress={() => confirmarCompra('QR')}
+                >
+                  <ThemedText style={{ color: colors.actionText }}>
+                    {procesando ? 'Enviando…' : 'Enviar solicitud de pago'}
+                  </ThemedText>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[styles.btn, { backgroundColor: colors.actionDanger, alignSelf: 'stretch' }]}
+                  onPress={() => {
+                    setMostrarQR(false);
+                    setComprobanteUri(null);
+                  }}
+                >
+                  <ThemedText style={{ color: colors.actionText }}>Cancelar</ThemedText>
+                </TouchableOpacity>
+              </ScrollView>
+            </View>
           </View>
-        )}
+        </Modal>
       </View>
     )}
   </>
@@ -1225,6 +1403,8 @@ return (
   showsVerticalScrollIndicator={true}
 >
         <View>
+          <PedidosAdmin />
+
           <ResumenReportes
   ventas={ventasOrdenadas}
   totalIngresos={totalVentas}
@@ -1644,18 +1824,28 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
 
-  qrContainer: {
-    marginTop: 25,
+  qrOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.7)',
     alignItems: 'center',
-    bottom: 60,
+    justifyContent: 'center',
+    padding: 16,
+  },
+
+  qrCaja: {
+    width: '100%',
+    maxWidth: 420,
+    maxHeight: '92%',
+    borderRadius: 14,
+    borderWidth: 1,
+    padding: 16,
   },
 
   qrImage: {
-    width: 310,
-    height: 250,
-    borderRadius: 25,
-    marginTop: 40,
-    bottom: 35,
+    width: '100%',
+    aspectRatio: 1.2,
+    maxHeight: 280,
+    borderRadius: 16,
   },
    // Cuadrícula de dos columnas para la vista del cliente
   clientGrid: {

@@ -14,6 +14,7 @@ import { ProductProvider } from '@/context/ProductContext';
 import { ThemeProvider } from '@/context/ThemeContext';
 import { TransactionProvider } from '@/context/TransactionContext';
 import { useColorScheme } from '@/hooks/use-color-scheme';
+import '@/utils/alertas-web';
 
 function RootLayoutContent() {
   const colorScheme = useColorScheme();
